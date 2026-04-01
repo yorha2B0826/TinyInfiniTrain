@@ -6,6 +6,10 @@
 #include <numeric>
 #include <cub/version.cuh>
 
+#if defined(CUB_VERSION) && CUB_VERSION >= 200800
+    #include <cuda/std/functional>
+#endif
+
 #include "glog/logging.h"
 
 #include "infini_train/include/dispatcher.h"
@@ -17,7 +21,6 @@ constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
 }
 
 #if defined(CUB_VERSION) && CUB_VERSION >= 200800
-    #include <cuda/std/functional>
     using CubSumOp = ::cuda::std::plus<>;
     using CubMaxOp = ::cuda::maximum<>;
     using CubMinOp = ::cuda::minimum<>;

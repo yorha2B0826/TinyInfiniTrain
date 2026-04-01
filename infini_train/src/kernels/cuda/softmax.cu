@@ -4,6 +4,10 @@
 #include <cub/block/block_reduce.cuh>
 #include <cub/version.cuh>
 
+#if defined(CUB_VERSION) && CUB_VERSION >= 200800
+    #include <cuda/std/functional>
+#endif
+
 #include "glog/logging.h"
 
 #include "infini_train/include/dispatcher.h"
@@ -12,7 +16,6 @@
 namespace infini_train::kernels::cuda {
 
 #if defined(CUB_VERSION) && CUB_VERSION >= 200800
-    #include <cuda/std/functional>
     using CubSumOp = ::cuda::std::plus<>;
     using CubMaxOp = ::cuda::maximum<>;
     using CubMinOp = ::cuda::minimum<>;
