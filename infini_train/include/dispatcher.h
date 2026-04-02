@@ -18,10 +18,14 @@ public:
         // =================================== 作业 ===================================
         // TODO：实现通用kernel调用接口
         // 功能描述：将存储的函数指针转换为指定类型并调用
-        // =================================== 作业 ===================================
-
         using FuncT = RetT (*)(ArgsT...);
-        // TODO: 实现函数调用逻辑
+        auto func = reinterpret_cast<FuncT>(func_ptr_);
+        if constexpr (std::is_void_v<RetT>){
+            func(std::forward<ArgsT>(args)...);
+        }else{
+            return func(std::forward<ArgsT>(args)...);
+        }
+        // =================================== 作业 ===================================
     }
 
 private:
@@ -47,6 +51,11 @@ public:
         // =================================== 作业 ===================================
         // TODO：实现kernel注册机制
         // 功能描述：将kernel函数与设备类型、名称绑定
+        CHECK(!key_to_kernel_map_.contains(key))
+            << "Kernel already registered: " << key.second
+            << " on device: " << static_cast<int>(key.first);
+
+        key_to_kernel_map_.emplace(key, KernelFunction(std::forward<FuncT>(kernel)));
         // =================================== 作业 ===================================
     }
 
@@ -55,8 +64,18 @@ private:
 };
 } // namespace infini_train
 
+#define INFINI_TRAIN_CONCAT_IMPL(a, b) a##b
+#define INFINI_TRAIN_CONCAT(a, b) INFINI_TRAIN_CONCAT_IMPL(a, b)
+
 #define REGISTER_KERNEL(device, kernel_name, kernel_func)                                                              \
-    // =================================== 作业 ===================================
-    // TODO：实现自动注册宏
-    // 功能描述：在全局静态区注册kernel，避免显式初始化代码
-    // =================================== 作业 ===================================
+    /* =================================== 作业 =================================== */                                  \
+    /* TODO：实现自动注册宏 */                                                                                         \
+    /* 功能描述：在全局静态区注册kernel，避免显式初始化代码 */                                                        \
+    [[maybe_unused]] static const bool INFINI_TRAIN_CONCAT(                                                             \
+        infini_train_kernel_registered_, __LINE__) = []() {                                                             \
+        ::infini_train::Dispatcher::Instance().Register({device, #kernel_name}, kernel_func);                           \
+        return true;                                                                                                    \
+    }();                                                                                                                \
+    /* =================================== 作业 =================================== */
+
+
