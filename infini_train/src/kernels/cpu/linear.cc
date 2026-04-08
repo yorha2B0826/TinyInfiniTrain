@@ -9,15 +9,55 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+namespace {
+using MatrixMap
+    = Eigen::Map<Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>;
+using ConstMatrixMap
+    = Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>;
+} // namespace
+
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other) {
     // =================================== 作业 ===================================
     // TODO：实现CPU上的矩阵乘法前向计算
     // REF:
-    // =================================== 作业 ===================================
+    const auto &input_dims = input->Dims();
+    const auto &other_dims = other->Dims();
 
-    auto output = std::make_shared<Tensor>();
-    return {output};
+    CHECK_GE(input_dims.size(), 2);
+    CHECK_EQ(input_dims.size(), other_dims.size());
+    CHECK(input->Dtype() == other->Dtype());
+    CHECK(input->GetDevice() == other->GetDevice());
+
+    const int64_t batch_size = std::accumulate(input_dims.begin(), input_dims.end() - 2, int64_t{1}, std::multiplies<int64_t>{});
+
+    const int64_t M = input_dims[input_dims.size() - 2];
+    const int64_t K = input_dims[input_dims.size() - 1];
+    const int64_t N = other_dims[other_dims.size() - 1];
+
+    CHECK_EQ(other_dims[other_dims.size() - 2], K);
+    for(size_t i = 0; i + 2 < input_dims.size(); ++i){
+        CHECK_EQ(input_dims[i], other_dims[i]);
+    }
+
+    std::vector<int64_t> output_dims = input_dims;
+    output_dims.back() = N;
+    auto output = std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
+
+    const float *a_ptr = static_cast<const float *>(input->DataPtr());
+    const float *b_ptr = static_cast<const float *>(other->DataPtr());
+    float *c_ptr = static_cast<float *>(output->DataPtr());
+
+    for(int64_t b = 0; b < batch_size; ++b){
+        ConstMatrixMap a(a_ptr + b * M * K, M, K);
+        ConstMatrixMap b_mat(b_ptr + b * K * N, K, N);
+        MatrixMap c(c_ptr + b * M * N, M, N);
+        c = a * b_mat;
+    }
+
+    return output;
+
+    // =================================== 作业 ===================================
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
@@ -26,11 +66,45 @@ MatmulBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tenso
     // =================================== 作业 ===================================
     // TODO：实现CPU上的矩阵乘法反向传播
     // REF:
+    const auto &input_dims = input->Dims();
+    const auto &other_dims = other->Dims();
+    const auto &grad_dims = grad_output->Dims();
+
+    CHECK_GE(input_dims.size(), 2);
+    CHECK_EQ(input_dims.size(), other_dims.size());
+    CHECK_EQ(input_dims.size(), grad_dims.size());
+
+    const int64_t batch_size = std::accumulate(input_dims.begin(), input_dims.end() - 2, int64_t{1}, std::multiplies<int64_t>{});
+    const int64_t M = input_dims[input_dims.size() - 2];
+    const int64_t K = input_dims[input_dims.size() - 1];
+    const int64_t N = other_dims[other_dims.size() - 1];
+
+    CHECK_EQ(other_dims[other_dims.size() - 2], K);
+    CHECK_EQ(grad_dims[grad_dims.size() - 2], M);
+    CHECK_EQ(grad_dims[grad_dims.size() - 1], N);
+    auto grad_input = std::make_shared<Tensor>(input_dims, input->Dtype(), input->GetDevice());
+    auto grad_other = std::make_shared<Tensor>(other_dims, other->Dtype(), other->GetDevice());
+
+    const float *a_ptr = static_cast<const float *>(input->DataPtr());
+    const float *b_ptr = static_cast<const float *>(other->DataPtr());
+    const float *g_ptr = static_cast<const float *>(grad_output->DataPtr());
+
+    float *ga_ptr = static_cast<float *>(grad_input->DataPtr());
+    float *gb_ptr = static_cast<float *>(grad_other->DataPtr());
+
+    for(int64_t b = 0; b < batch_size; ++b){
+        ConstMatrixMap a(a_ptr + b * M * K, M, K);
+        ConstMatrixMap b_mat(b_ptr + b * K * N, K, N);
+        ConstMatrixMap g(g_ptr + b * M * N, M, N);
+
+        MatrixMap ga(ga_ptr + b * M * K, M, K);
+        MatrixMap gb(gb_ptr + b * K * N, K, N);
+        ga = g * b_mat.transpose();
+        gb = a.transpose() * g;
+    }
+    return {grad_input, grad_other};
     // =================================== 作业 ===================================
 
-    auto grad_input = std::make_shared<Tensor>();
-    auto grad_other = std::make_shared<Tensor>();
-    return {grad_input, grad_other};
 }
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,

@@ -282,6 +282,30 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     // =================================== 作业 ===================================
     // TODO：实现张量扁平化操作，将指定维度范围[start, end]内的所有维度合并为一个维度
     // HINT:
+    const int64_t ndim = static_cast<int64_t>(dims_.size());
+    CHECK_GE(ndim, 1);
+
+    if(start < 0){
+        start += ndim;
+    }
+    if(end < 0){
+        end += ndim;
+    }
+    CHECK_GE(start, 0);
+    CHECK_LE(start, end);
+    CHECK_LT(end, ndim);
+
+    int64_t flattened_size = 1;
+    for(int64_t i = start; i <= end; ++i){
+        flattened_size *= dims_[i];
+    }
+
+    std::vector<int64_t> new_shape;
+    new_shape.reserve(ndim - (end - start));
+    new_shape.insert(new_shape.end(), dims_.begin(), dims_.begin() + start);
+    new_shape.push_back(flattened_size);
+    new_shape.insert(new_shape.end(), dims_.begin() + end + 1, dims_.end());
+    return  Contiguous()->View(new_shape);
     // =================================== 作业 ===================================
 
     return std::make_shared<Tensor>();
@@ -358,6 +382,23 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph, bool 
     // =================================== 作业 ===================================
     // TODO：实现自动微分反向传播
     // 功能描述：1. 计算当前张量对叶子节点的梯度    2. 支持多输出场景的梯度累加
+    CHECK(requires_grad_) << "Backward called on a tensor that does not require grad";
+    if(!gradient) {
+        gradient = std::make_shared<Tensor> (dims_, dtype_, GetDevice());
+        gradient -> Fill<float>(1.0f);
+    }else{
+        CHECK(gradient->Dims() == dims_);
+        CHECK_EQ(static_cast<int>(gradient->Dtype()), static_cast<int>(dtype_));
+        CHECK(gradient->GetDevice() == GetDevice());
+    }
+
+    if(grad_fn_){
+        grad_fn_->BackwardPartial(gradient, output_idx_);
+    }else if(grad_){
+        auto device = GetDevice().Type();
+        auto kernel = Dispatcher::Instance().GetKernel({device, "AccumulateGrad"});
+        kernel.Call<void>(gradient, 1.0f, grad_);
+    }
     // =================================== 作业 ===================================
 }
 
