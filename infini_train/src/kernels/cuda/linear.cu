@@ -27,10 +27,47 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input, cons
     // =================================== 作业 ===================================
     // TODO：实现CUDA上的矩阵乘法前向计算
     // REF:
-    // =================================== 作业 ===================================
+    const auto &input_dims = input->Dims();
+    const auto &other_dims = other->Dims();
 
-    auto output = std::make_shared<Tensor>();
+    CHECK_GE(input_dims.size(), 2);
+    CHECK_EQ(input_dims.size(), other_dims.size());
+    CHECK(input->Dtype() == other->Dtype());
+    CHECK(input->GetDevice() == other->GetDevice());
+
+    const int64_t batch_size = std::accumulate(input_dims.begin(), input_dims.end() - 2, int64_t{1}, std::multiplies<int64_t>{});
+    
+    const int64_t M = input_dims[input_dims.size() - 2];
+    const int64_t K = input_dims[input_dims.size() - 1];
+    const int64_t N = other_dims[other_dims.size() - 1];
+
+    CHECK_EQ(other_dims[other_dims.size() - 2], K);
+    for(size_t i = 0; i + 2 < input_dims.size(); ++i){
+        CHECK_EQ(input_dims[i], other_dims[i]);
+    }
+
+    std::vector<int64_t> output_dims = input_dims;
+    output_dims.back() = N;
+    auto output = std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
+
+    const int m = static_cast<int>(M);
+    const int n = static_cast<int>(N);
+    const int k = static_cast<int>(K);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+
+    cublasHandle_t handle;
+    CUBLAS_CHECK(cublasCreate(&handle));
+    CUBLAS_CHECK(cublasSgemmStridedBatched(
+        handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
+        static_cast<const float *>(other->DataPtr()), n, K * N,
+        static_cast<const float *>(input->DataPtr()), k, M * K,
+        &beta, static_cast<float *>(output->DataPtr()), n, M * N,
+        static_cast<int>(batch_size)));
+
+    CUBLAS_CHECK(cublasDestroy(handle));
     return output;
+    // =================================== 作业 ===================================
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
@@ -39,11 +76,55 @@ MatmulBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tenso
     // =================================== 作业 ===================================
     // TODO：实现CUDA上的矩阵乘法反向传播
     // REF:
-    // =================================== 作业 ===================================
+    const auto &input_dims = input->Dims();
+    const auto &other_dims = other->Dims();
+    const auto &grad_dims = grad_output->Dims();
 
-    auto grad_input = std::make_shared<Tensor>();
-    auto grad_other = std::make_shared<Tensor>();
+    CHECK_GE(input_dims.size(), 2);
+    CHECK_EQ(input_dims.size(), other_dims.size());
+    CHECK_EQ(input_dims.size(), grad_dims.size());
+
+    const int64_t batch_size = std::accumulate(input_dims.begin(), input_dims.end() - 2, int64_t{1}, std::multiplies<int64_t>{});
+    const int64_t M = input_dims[input_dims.size() - 2];
+    const int64_t K = input_dims[input_dims.size() - 1];
+    const int64_t N = other_dims[other_dims.size() - 1];
+
+    CHECK_EQ(other_dims[other_dims.size() - 2], K);
+    CHECK_EQ(grad_dims[grad_dims.size() - 2], M);
+    CHECK_EQ(grad_dims[grad_dims.size() - 1], N);
+
+    auto grad_input = std::make_shared<Tensor>(input_dims, input->Dtype(), input->GetDevice());
+    auto grad_other = std::make_shared<Tensor>(other_dims, other->Dtype(), other->GetDevice());
+
+    const int m = static_cast<int>(M);
+    const int n = static_cast<int>(N);
+    const int k = static_cast<int>(K);
+
+    const int batch = static_cast<int>(batch_size);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+
+    cublasHandle_t handle;
+    CUBLAS_CHECK(cublasCreate(&handle));
+    // grad_input(M,K) = grad_output(M,N) * other(K,N)^T
+    CUBLAS_CHECK(cublasSgemmStridedBatched(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, k, m, n, &alpha,
+        static_cast<const float *>(other->DataPtr()), n, K * N,
+        static_cast<const float *>(grad_output->DataPtr()), n, M * N,
+        &beta, static_cast<float *>(grad_input->DataPtr()), k, M * K,
+        batch));
+
+    // grad_other(K,N) = input(M,K)^T * grad_output(M,N)
+    CUBLAS_CHECK(cublasSgemmStridedBatched(
+        handle, CUBLAS_OP_N, CUBLAS_OP_T, n, k, m, &alpha,
+        static_cast<const float *>(grad_output->DataPtr()), n, M * N,
+        static_cast<const float *>(input->DataPtr()), k, M * K,
+        &beta, static_cast<float *>(grad_other->DataPtr()), n, K * N,
+        batch));
+
+    CUBLAS_CHECK(cublasDestroy(handle));
     return {grad_input, grad_other};
+    // =================================== 作业 ===================================
 }
 
 __global__ void BiasCopyKernel(float *output, const float *bias, int bs, int out_features) {
