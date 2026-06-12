@@ -1,4 +1,5 @@
 #include "cublas_v2.h"
+#include "cublasLt.h"
 #include "glog/logging.h"
 #include <cub/block/block_reduce.cuh>
 
@@ -226,6 +227,126 @@ __global__ void ReduceColumnsKernel(const float *__restrict__ input, float *__re
     }
 }
 
+namespace {
+
+// For a very large reduction dimension, cuBLAS selects an architecture-dependent
+// split-K configuration. Fix the reduction configuration explicitly so that the
+// accumulation order remains stable across GPUs with different SM counts and
+// does not drift from the reference training trajectory.
+cublasStatus_t GemmLargeKSplitK(cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
+                                const float *alpha, const float *A, int lda, const float *B, int ldb,
+                                const float *beta, float *C, int ldc) {
+    constexpr int kAlgoId = 1;
+    constexpr int kTileId = CUBLASLT_MATMUL_TILE_128x32;
+    constexpr int kSplitKNum = 9;
+    constexpr int kCtaSwizzling = 1;
+
+    cublasLtHandle_t lt_handle = nullptr;
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    void *workspace = nullptr;
+
+    auto cleanup = [&]() {
+        if (workspace) {
+            cudaFree(workspace);
+        }
+        if (c_desc) {
+            cublasLtMatrixLayoutDestroy(c_desc);
+        }
+        if (b_desc) {
+            cublasLtMatrixLayoutDestroy(b_desc);
+        }
+        if (a_desc) {
+            cublasLtMatrixLayoutDestroy(a_desc);
+        }
+        if (op_desc) {
+            cublasLtMatmulDescDestroy(op_desc);
+        }
+        if (lt_handle) {
+            cublasLtDestroy(lt_handle);
+        }
+    };
+
+    cublasStatus_t status = cublasLtCreate(&lt_handle);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        return status;
+    }
+    status = cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return status;
+    }
+    status = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa));
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        status = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb));
+    }
+    const int a_rows = (transa == CUBLAS_OP_N) ? m : k;
+    const int a_cols = (transa == CUBLAS_OP_N) ? k : m;
+    const int b_rows = (transb == CUBLAS_OP_N) ? k : n;
+    const int b_cols = (transb == CUBLAS_OP_N) ? n : k;
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        status = cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_32F, a_rows, a_cols, lda);
+    }
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        status = cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_32F, b_rows, b_cols, ldb);
+    }
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        status = cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32F, m, n, ldc);
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return status;
+    }
+
+    cublasLtMatmulAlgo_t algo{};
+    status = cublasLtMatmulAlgoInit(lt_handle, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
+                                    CUDA_R_32F, CUDA_R_32F, kAlgoId, &algo);
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        int tile_id = kTileId;
+        int split_k_num = kSplitKNum;
+        int reduction_scheme = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        int cta_swizzling = kCtaSwizzling;
+        status = cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id));
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            status = cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k_num,
+                                                          sizeof(split_k_num));
+        }
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            status = cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                          &reduction_scheme, sizeof(reduction_scheme));
+        }
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            status = cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &cta_swizzling,
+                                                          sizeof(cta_swizzling));
+        }
+    }
+    cublasLtMatmulHeuristicResult_t heuristic_result{};
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        status = cublasLtMatmulAlgoCheck(lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc, &algo,
+                                         &heuristic_result);
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        cleanup();
+        return status;
+    }
+
+    const size_t workspace_size = heuristic_result.workspaceSize;
+    if (workspace_size > 0) {
+        if (cudaMalloc(&workspace, workspace_size) != cudaSuccess) {
+            cleanup();
+            return CUBLAS_STATUS_ALLOC_FAILED;
+        }
+    }
+    status = cublasLtMatmul(lt_handle, op_desc, alpha, A, a_desc, B, b_desc, beta, C, c_desc, C, c_desc, &algo,
+                            workspace, workspace_size, nullptr);
+    cleanup();
+    return status;
+}
+
+} // namespace
+
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 LinearBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight, bool transpose,
                int64_t out_features, const std::shared_ptr<Tensor> &grad_output, const bool bias) {
@@ -262,10 +383,22 @@ LinearBackward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tenso
         // C = d_input.T[in_features, bs]
         // A = weight.T[in_features, out_features]
         // B = d_output.T[out_features, bs]
-        CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, in_features, bs, out_features, &alpha,
-                                 static_cast<const float *>(weight->DataPtr()), in_features,
-                                 static_cast<const float *>(grad_output->DataPtr()), out_features, &beta,
-                                 static_cast<float *>(grad_input->DataPtr()), in_features));
+        bool used_lt = false;
+        if (out_features >= 4096) {
+            used_lt = GemmLargeKSplitK(CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(in_features),
+                                       static_cast<int>(bs), static_cast<int>(out_features), &alpha,
+                                       static_cast<const float *>(weight->DataPtr()), static_cast<int>(in_features),
+                                       static_cast<const float *>(grad_output->DataPtr()),
+                                       static_cast<int>(out_features), &beta,
+                                       static_cast<float *>(grad_input->DataPtr()), static_cast<int>(in_features))
+                      == CUBLAS_STATUS_SUCCESS;
+        }
+        if (!used_lt) {
+            CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, in_features, bs, out_features, &alpha,
+                                     static_cast<const float *>(weight->DataPtr()), in_features,
+                                     static_cast<const float *>(grad_output->DataPtr()), out_features, &beta,
+                                     static_cast<float *>(grad_input->DataPtr()), in_features));
+        }
 
         // d_weight = d_output.T * input --> d_weight.T = input.T * d_output
         // C = d_weight.T[in_features, out_features]

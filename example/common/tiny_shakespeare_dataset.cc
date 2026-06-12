@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -61,14 +62,57 @@ TinyShakespeareFile ReadTinyShakespeareFile(const std::string &path, size_t sequ
     | magic(4B) | version(4B) | num_toks(4B) | reserved(1012B) | token数据           |
     ----------------------------------------------------------------------------------
        =================================== 作业 =================================== */
+    CHECK_GT(sequence_length, 0);
+    CHECK(std::filesystem::exists(path)) << "File not found: " << path;
+
+    std::ifstream ifs(path, std::ios::binary);
+    CHECK(ifs.is_open()) << "Failed to open file: " << path;
+
+    const auto header = ReadSeveralBytesFromIfstream(1024, &ifs);
+    CHECK(static_cast<bool>(ifs)) << "Failed to read dataset header: " << path;
+
+    const auto magic = BytesToType<uint32_t>(header, 0);
+    const auto version = BytesToType<uint32_t>(header, 4);
+    const auto num_toks = BytesToType<uint32_t>(header, 8);
+
+    CHECK(kTypeMap.contains(static_cast<int>(magic))) << "Unsupported dataset magic: " << magic;
+    CHECK_EQ(version, 1);
+    const auto type = kTypeMap.at(static_cast<int>(magic));
+    const size_t token_size = kTypeToSize.at(type);
+
+    const auto raw_data = ReadSeveralBytesFromIfstream(static_cast<size_t>(num_toks) * token_size, &ifs);
+    CHECK(static_cast<bool>(ifs)) << "Failed to read dataset tokens: " << path;
+
+    // Embedding 及 operator[] 的 target 偏移都要求 token 以 int64 存储。
+    std::vector<int64_t> tokens(num_toks);
+    if (type == TinyShakespeareType::kUINT16) {
+        for (uint32_t i = 0; i < num_toks; ++i) {
+            tokens[i] = static_cast<int64_t>(BytesToType<uint16_t>(raw_data, static_cast<size_t>(i) * token_size));
+        }
+    } else {
+        for (uint32_t i = 0; i < num_toks; ++i) {
+            tokens[i] = static_cast<int64_t>(BytesToType<uint32_t>(raw_data, static_cast<size_t>(i) * token_size));
+        }
+    }
+
+    const std::vector<int64_t> tensor_dims = {static_cast<int64_t>(num_toks)};
+    infini_train::Tensor tensor(tensor_dims, DataType::kINT64);
+    std::memcpy(tensor.DataPtr(), tokens.data(), tokens.size() * sizeof(int64_t));
+
+    std::vector<int64_t> dims = {static_cast<int64_t>(num_toks / sequence_length),
+                                 static_cast<int64_t>(sequence_length)};
+    return {type, dims, tensor};
 }
 } // namespace
 
-TinyShakespeareDataset::TinyShakespeareDataset(const std::string &filepath, size_t sequence_length) {
+TinyShakespeareDataset::TinyShakespeareDataset(const std::string &filepath, size_t sequence_length)
+    : text_file_(ReadTinyShakespeareFile(filepath, sequence_length)), sequence_length_(sequence_length),
+      sequence_size_in_bytes_(sequence_length * sizeof(int64_t)), num_samples_(text_file_.dims[0] - 1) {
     // =================================== 作业 ===================================
     // TODO：初始化数据集实例
     // HINT: 调用ReadTinyShakespeareFile加载数据文件
     // =================================== 作业 ===================================
+    CHECK_GT(num_samples_, 0);
 }
 
 std::pair<std::shared_ptr<infini_train::Tensor>, std::shared_ptr<infini_train::Tensor>>

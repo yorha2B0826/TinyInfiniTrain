@@ -1,10 +1,14 @@
 #include "example/common/tokenizer.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <unordered_set>
 #include <vector>
 
 #include "glog/logging.h"
@@ -78,6 +82,34 @@ Tokenizer::Tokenizer(const std::string &filepath) {
     | magic(4B) | version(4B) | vocab_size(4B) | reserved(1012B) | token词表数据       |
     ----------------------------------------------------------------------------------
     ===================================== 作业 ===================================== */
+    CHECK(std::filesystem::exists(filepath)) << "File not found: " << filepath;
+
+    std::ifstream ifs(filepath, std::ios::binary);
+    CHECK(ifs.is_open()) << "Failed to open file: " << filepath;
+
+    const auto header = ReadSeveralBytesFromIfstream(1024, &ifs);
+    CHECK(static_cast<bool>(ifs)) << "Failed to read tokenizer header: " << filepath;
+
+    magic_number_ = BytesToType<uint32_t>(header, 0);
+    const auto version = BytesToType<uint32_t>(header, 4);
+    vocab_size_ = BytesToType<uint32_t>(header, 8);
+
+    CHECK(kEotMap.contains(magic_number_)) << "Unsupported tokenizer magic: " << magic_number_;
+    CHECK(version == static_cast<uint32_t>(Version::kV2)) << "Unsupported tokenizer version: " << version;
+
+    eot_token_ = kEotMap.at(magic_number_);
+    token_table_.clear();
+    token_table_.reserve(vocab_size_);
+
+    for (uint32_t token_id = 0; token_id < vocab_size_; ++token_id) {
+        const auto length_bytes = ReadSeveralBytesFromIfstream(1, &ifs);
+        CHECK(static_cast<bool>(ifs)) << "Failed to read token length at token_id " << token_id;
+        const uint8_t token_length = length_bytes[0];
+
+        const auto token_bytes = ReadSeveralBytesFromIfstream(token_length, &ifs);
+        CHECK(static_cast<bool>(ifs)) << "Failed to read token bytes at token_id " << token_id;
+        token_table_.emplace_back(reinterpret_cast<const char *>(token_bytes.data()), token_length);
+    }
 }
 
 std::string Tokenizer::Decode(uint32_t token_id) const {
@@ -85,7 +117,8 @@ std::string Tokenizer::Decode(uint32_t token_id) const {
     TODO：实现token_id到文本的转换
     功能描述：根据token_id返回对应的文本片段
     ===================================== 作业 ===================================== */
-    return "";
+    CHECK_LT(token_id, token_table_.size()) << "Invalid token_id: " << token_id;
+    return token_table_[token_id];
 }
 
 void Tokenizer::GenerateText(infini_train::nn::Module &model, uint32_t batch_size, uint32_t sequence_length,
@@ -104,13 +137,64 @@ void Tokenizer::GenerateText(infini_train::nn::Module &model, uint32_t batch_siz
     std::cout << "The meaning of life is";
 
     auto x = std::make_shared<infini_train::Tensor>(x_tensor.To(device));
-    uint64_t kRngState = kRngState;
+    uint64_t kRngState = ::infini_train::kRngState;
+
+    // 推理阶段不构建 autograd 图，避免 Softmax 等节点保存 output 形成引用环并持续占用显存。
+    auto parameters = model.Parameters();
+    std::vector<std::shared_ptr<Tensor>> unique_parameters;
+    std::vector<bool> requires_grad_flags;
+    std::unordered_set<const Tensor *> seen;
+    for (const auto &param : parameters) {
+        if (seen.insert(param.get()).second) {
+            unique_parameters.push_back(param);
+            requires_grad_flags.push_back(param->requires_grad());
+            param->set_requires_grad(false);
+        }
+    }
+
     LOG(INFO) << "start generate text:";
     for (int t = prompt_len; t < text_length; t++) {
         /* ===================================== 作业 =====================================
         TODO：实现单步文本生成逻辑
         HINT：调用model.Forward推理获取logits，根据推理结果进行随机采样，调用Decode获取文本结果
         ===================================== 作业 ===================================== */
+        auto logits = model.Forward({x})[0];
+        const int64_t vocab_size = logits->Dims().back();
+        CHECK_EQ(vocab_size, static_cast<int64_t>(vocab_size_));
+
+        auto logits_cpu = logits->To(Device(DeviceType::kCPU, 0));
+        const float *logits_ptr = static_cast<const float *>(logits_cpu.DataPtr());
+        const int64_t position = t - 1;
+
+        std::vector<float> probabilities(vocab_size);
+        for (uint32_t b = 0; b < batch_size; ++b) {
+            const float *logits_row
+                = logits_ptr + (static_cast<int64_t>(b) * sequence_length + position) * vocab_size;
+
+            float max_logit = logits_row[0];
+            for (int64_t i = 1; i < vocab_size; ++i) { max_logit = std::max(max_logit, logits_row[i]); }
+
+            float sum_exp = 0.0f;
+            for (int64_t i = 0; i < vocab_size; ++i) {
+                probabilities[i] = std::exp(logits_row[i] - max_logit);
+                sum_exp += probabilities[i];
+            }
+            for (int64_t i = 0; i < vocab_size; ++i) { probabilities[i] /= sum_exp; }
+
+            const int token_id = SampleMult(probabilities.data(), static_cast<int>(vocab_size), RandomF32(kRngState));
+            x_buff[static_cast<int64_t>(b) * sequence_length + t] = token_id;
+            if (b == 0) {
+                std::cout << Decode(static_cast<uint32_t>(token_id));
+                std::cout.flush();
+            }
+        }
+
+        // x_buff 指向 CPU 上的原始 tensor，更新后需要同步到 inference 设备。
+        x = std::make_shared<infini_train::Tensor>(x_tensor.To(device));
+    }
+
+    for (size_t i = 0; i < unique_parameters.size(); ++i) {
+        unique_parameters[i]->set_requires_grad(requires_grad_flags[i]);
     }
     std::cout << std::endl;
 }
